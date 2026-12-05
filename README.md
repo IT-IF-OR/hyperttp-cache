@@ -1,70 +1,74 @@
 # @hyperttp/cache
 
-> English | [Русский](https://github.com/IT-IF-OR/hyperttp-cache/tree/main/lang/ru)
+[English](https://github.com/IT-IF-OR/hyperttp-cache) · [Русский](https://github.com/IT-IF-OR/hyperttp-cache/blob/main/lang/ru/README.md)
 
-High-performance LRU caching plugin for Hyperttp with TTL support and concurrent request deduplication.
+In-memory LRU response caching with TTL and concurrent request deduplication for Hyperttp.
 
 ## Features
 
-- In-memory LRU cache with configurable TTL and size limits.
-- Concurrent request deduplication and cache stampede protection.
-- HTTP revalidation with `ETag` and `Last-Modified`.
-- Core3 request-settlement integration (`@hyperttp/types ^0.5.0`).
+- Configurable TTL and entry-count limit, backed by `hcacher`.
+- Concurrent equivalent requests share one in-flight result within a plugin instance.
+- Core3 final-settlement integration through `RequestContext.onSettled` and `acceptFinalResponse`, with legacy response/error-hook fallback.
+
+The plugin does **not** implement HTTP revalidation (`ETag`, `Last-Modified`, conditional requests or 304 merging), `Cache-Control`, or `Vary` policies. Configure eligibility, storage policy and keys for your application.
 
 ## Installation
 
-```bash
-npm install @hyperttp/cache
+```sh
+npm install @hyperttp/cache @hyperttp/types hcacher
 # or
-bun add @hyperttp/cache
+bun add @hyperttp/cache @hyperttp/types hcacher
 ```
+
+Current peer dependencies: `@hyperttp/types ^0.5.8` and `hcacher ^0.3.2`.
 
 ## Usage
 
+Register once on an already configured Hyperttp client/core:
+
 ```ts
-import { HyperClient } from "hyperttp";
 import { withCache } from "@hyperttp/cache";
 
-const client = new HyperClient({
-  plugins: [withCache()],
-});
+client.use(withCache({ ttl: 60_000, maxSize: 500 }));
 
 const response = await client.get("https://api.example.com/data");
 ```
 
-Configure the plugin with the exported `CacheManagerOptions` type. Cache behavior is controlled by
-`enabled`, `ttl`, `maxSize`, `touchOnGet`, `key`, `shouldCache`, and `shouldStoreResponse`.
-By default, only successful REST GET/HEAD responses are stored.
+Here `client` is application-provided. If your Hyperttp client already installs cache as a built-in plugin, configure that instance rather than registering another one. The factory reads the options passed to `withCache(options)`; it does not itself load `context.config.cache`.
 
-On Core3, storage and in-flight followers use the final settlement outcome, after blocking
-response transformations and error recovery. Final cache hits and followers skip duplicate
-response transformations via `acceptFinalResponse`. A resolved response with `ok: false`
-is forwarded to followers but is not stored by default. Cache policy/storage errors during
-settlement are diagnostic only and do not strand followers.
+## Options and defaults
 
-Contexts without `onSettled` retain response/error-hook behavior and cannot guarantee final
-outcomes. Place metrics/observation plugins before the cache if they must observe hits and
-followers: a cache short-circuit skips later request hooks. In-flight followers do not yet
-support independent cancellation; streaming or non-cloneable payloads are not independently
-replayable and should be excluded with `shouldCache`/`shouldStoreResponse`.
+Use the exported `CacheManagerOptions` type:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | enabled | `false` returns a named no-op plugin. |
+| `ttl` | `300_000` | Entry lifetime in milliseconds, measured from storage. |
+| `maxSize` | `1000` | Maximum retained entries, not a byte limit. |
+| `touchOnGet` | `true` | Promote a cache hit in LRU order; does not extend TTL. |
+| `shouldCache(request, context?)` | REST GET/HEAD | Controls reads, storage participation and deduplication; method matching is case-insensitive. |
+| `key(request, context?)` | serialized protocol/input/metadata | Return a non-empty string, or `undefined` to bypass caching and deduplication. |
+| `shouldStoreResponse(response, request, context?)` | `response.ok` | Controls retention after completion; does not disable in-flight sharing. |
+
+Callbacks are synchronous. To cache another protocol or method, provide `shouldCache` and an appropriate safe `key`. `hcacher` accepts a positive safe integer or `Infinity` for `maxSize`, and a non-negative finite millisecond value or `Infinity` for `ttl`. Storage belongs to this plugin instance; it is not a distributed cache. The separately exported `CacheManager` has its own defaults and is not a handle to the plugin's internal storage.
+
+## Final lifecycle and response isolation
+
+On Core3, storage and in-flight followers use the final settlement outcome, after blocking response transformations and error recovery. Final cache hits and followers use `acceptFinalResponse` to skip duplicate response transformations. A resolved response with `ok: false` is forwarded to followers but is not stored by default. A failed outcome rejects followers and releases the key.
+
+Cache policy/storage errors during Core3 settlement are diagnostic only and do not strand followers; snapshot failures reject followers. Contexts without `onSettled` retain response/error-hook behavior and cannot guarantee final outcomes. Place metrics/observation plugins before cache if they must observe hits and followers: a cache short-circuit skips later request hooks.
+
+Headers are shallow-copied; data and metadata are cloned with `structuredClone` where possible. Uncloneable values and streams remain shared references, and nested header arrays are not deep-cloned. Exclude streaming/non-replayable responses with `shouldCache`/`shouldStoreResponse`; storage rejection alone does not prevent concurrent sharing. Followers do not support independent cancellation, and requests carrying signals are not automatically excluded. Use `shouldCache` to exclude them when needed.
 
 ## Authentication and cache keys
 
-Register `withAuth()` before `withCache()`. The default key bypasses requests with
-`@hyperttp/auth.identity` or standard credential headers (`Authorization`,
-`Proxy-Authorization`, `Cookie`, `X-API-Key`), rather than serializing their secrets.
-This applies to both cached responses and in-flight deduplication.
+Register `withAuth()` before `withCache()`. The default key bypasses requests with an auth identity, `@hyperttp/auth.applied: true`, or standard credential headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `X-API-Key`). This applies to both cached responses and in-flight deduplication.
 
-**Migration from 2.0.3:** Identity alone no longer enables the default cache key.
-Configure a safe custom key to retain authenticated caching and deduplication.
+**Migration from 2.0.3:** Identity alone no longer enables the default cache key. Configure a safe custom key to retain authenticated caching and deduplication.
 
-Auth only publishes an identity when `getCacheKey()` is configured and returns one.
-Without it, query credentials and arbitrary auth headers are not automatically
-recognized: explicitly bypass those requests or provide a safe custom key.
+Auth publishes an identity only when `getCacheKey()` is configured and returns one. Requests marked by auth without a non-empty string identity bypass cache even with a custom key. This includes custom auth adapters. Never return credentials from `getCacheKey()` or a cache key callback.
 
-For authenticated requests, provide an explicit credential-free `key` that includes
-the non-secret identity supplied by auth's `getCacheKey()`. Return `undefined` when
-that identity is unavailable:
+For authenticated requests, explicitly include the non-secret identity and every non-secret response-varying field in your custom key. Unlike inflight, cache does **not** automatically partition custom keys by identity:
 
 ```ts
 withCache({
@@ -72,29 +76,53 @@ withCache({
     const identity = context?.state["@hyperttp/auth.identity"];
     if (typeof identity !== "string" || !identity) return undefined;
     if (request.protocol !== "rest") return undefined;
-    const { method, url } = request.input as { method: string; url: string };
-    // This endpoint uses header credentials, not query credentials.
-    return JSON.stringify({ protocol: request.protocol, method, url, identity });
+    const { method, url, headers } = request.input as {
+      method: string;
+      url: string;
+      headers?: HeadersInit;
+    };
+    // This endpoint uses header credentials, not query credentials or URL userinfo.
+    return JSON.stringify({
+      protocol: request.protocol,
+      method,
+      url,
+      language: new Headers(headers).get("accept-language"),
+      identity,
+    });
   },
 });
 ```
 
-Include all non-secret response-varying fields in custom keys. Never include tokens,
-passwords, cookies, or API keys. Arbitrary credential names, query credentials and
-custom protocol adapters cannot be detected automatically: configure a safe `key`
-or bypass those requests with `shouldCache`. Do not use the default key for them.
+The default key serializes input/metadata; it cannot universally detect credentials in query parameters, arbitrary headers or custom protocol fields. Manually supplied credentials may not have auth state. Bypass those requests or construct a credential-free key that retains all non-secret response-varying parameters. Never serialize tokens, passwords, cookies, API keys, or entire authenticated request objects into keys.
+
+## Public API
+
+- `withCache(options?)`: Hyperttp plugin factory.
+- `CacheManager`: re-export from `hcacher` for independent caches.
+- Types: `CacheManagerOptions`, `CacheEntry`, and `CacheEvents`.
+
+## Testing
+
+Install development dependencies with `bun install`. The existing `bun run test` command is unchanged.
+
+```sh
+bun run test:node
+bun run test:bun
+bun run test:deno
+bun run test:browser
+bun run test:all
+```
+
+All four commands run the full shared `tests/**/*.test.ts` suite. The browser command uses Vitest Browser Mode with Playwright in real headless Chromium, not a DOM emulator or Node API polyfills. `test:all` runs Node.js, Bun, Deno, then Chromium sequentially and stops on the first failure. The browser runner itself uses Node.js.
+
+Prerequisites: Node.js, Bun, Deno, and Playwright Chromium with its system dependencies. After `bun install`, provision Chromium if it is not already cached:
+
+```sh
+bunx playwright install chromium
+```
+
+Vitest and `@vitest/browser-playwright` are matched at `5.1.2`. Deno runs Vitest with Node compatibility, full permissions (`-A`), and the existing manually installed `node_modules`. No tests are skipped for a runtime.
 
 ## License
 
-MIT © dirold2
-
-### Conservative authentication defaults
-
-`@hyperttp/auth` marks participating requests with the non-secret
-`RequestContext.state["@hyperttp/auth.applied"]` boolean, including custom adapters.
-Register auth before cache/inflight. Authenticated requests bypass default cache
-and inflight keys. To opt in, supply a credential-free key and a stable non-secret
-identity; cache and inflight refuse requests marked by auth without identity
-even with a custom key. Do not return credentials from key callbacks. Manually supplied query
-or nonstandard header credentials cannot be detected universally: disable these
-plugins or configure safe scoped keys explicitly.
+[MIT](./LICENSE) © dirold2

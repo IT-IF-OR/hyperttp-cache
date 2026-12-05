@@ -1,5 +1,27 @@
 # Changelog
 
+## [3.0.4] - 2026-12-04
+
+### Fixed
+
+- Avoid unnecessary response snapshotting when an uncacheable request has no deduplicated followers.
+- Preserve response isolation for all concurrent followers, including when the storage policy rejects the response.
+- Detect credential headers in ordinary records without changing native `Headers` validation for malformed or exotic inputs.
+
+### Changed
+
+- Updated the `@hyperttp/types` peer dependency to `^0.5.8`, the `hcacher` peer dependency, and development tooling.
+
+### Tests
+
+- Added explicit Node.js, Bun, Deno, and real headless Chromium test commands plus a sequential fail-fast `test:all` matrix; retained the existing `test` command. The full shared suite runs without runtime skips or Node API polyfills, using `@vitest/browser-playwright@5.1.2` matched to installed Vitest.
+- Added coverage for credential-header variants, native-compatible header validation, response snapshot isolation, and final-settlement caching.
+
+### Tooling
+
+- Add root-level `tsconfig.test.json` and include source and test typechecking in the `typecheck` command.
+- Add GitHub Actions quality/build checks and Node.js, Bun, Deno, and Chromium runtime jobs; create a missing `v<version>` tag only after all required jobs succeed on a push to `main`, without replacing existing tags.
+
 ## [2.0.5] - 2026-11-02
 
 ### Tests

@@ -266,6 +266,14 @@ describe("withCache", () => {
       { "Proxy-Authorization": "Basic secret" },
       { Cookie: "session=secret" },
       { "X-API-Key": "secret" },
+      { aUtHoRiZaTiOn: "secret" },
+      Object.assign(Object.create(null), { Cookie: "secret" }),
+      { Authorization: 123 },
+      {
+        *[Symbol.iterator]() {
+          yield ["authorization", "secret"];
+        },
+      },
       new Headers({ Authorization: "Bearer secret" }),
       [["authorization", "Bearer secret"]],
     ].map((headers) => ({ headers })),
@@ -281,6 +289,114 @@ describe("withCache", () => {
     expect(plugin.onRequest?.(req, pluginContext, context("concurrent"))).toBeUndefined();
     plugin.onResponse?.(response("private"), req, pluginContext, first);
     expect(plugin.onRequest?.(req, pluginContext, context("later"))).toBeUndefined();
+  });
+
+  it.each([
+    { Accept: "application/json" },
+    Object.assign(Object.create(null), { Accept: "application/json" }),
+    { "x-count": 42 },
+    new Headers({ Accept: "application/json" }),
+    [["Accept", "application/json"]],
+  ])("caches safe headers using native-compatible validation: %j", async (headers) => {
+    const plugin = withCache();
+    plugin.setup?.(pluginContext);
+    const req: SendRequest = {
+      protocol: "rest",
+      input: { method: "GET", url: "/public", headers },
+    };
+    const first = context("first");
+    expect(plugin.onRequest?.(req, pluginContext, first)).toBeUndefined();
+    plugin.onResponse?.(response("public"), req, pluginContext, first);
+    expect(await plugin.onRequest?.(req, pluginContext, context("hit"))).toMatchObject({
+      data: "public",
+    });
+  });
+
+  it.each([
+    { "bad name": "value" },
+    { Accept: "bad\r\nvalue" },
+    { Accept: "\u0000" },
+    { Accept: "\u0100" },
+  ])("bypasses invalid header records: %j", (headers) => {
+    const plugin = withCache();
+    plugin.setup?.(pluginContext);
+    const req: SendRequest = {
+      protocol: "rest",
+      input: { method: "GET", url: "/public", headers },
+    };
+    const first = context("first");
+    expect(plugin.onRequest?.(req, pluginContext, first)).toBeUndefined();
+    plugin.onResponse?.(response("invalid"), req, pluginContext, first);
+    expect(plugin.onRequest?.(req, pluginContext, context("again"))).toBeUndefined();
+  });
+
+  it("does not snapshot an uncacheable response without followers", () => {
+    const plugin = withCache({ shouldCache: () => true, shouldStoreResponse: () => false });
+    plugin.setup?.(pluginContext);
+    const req = request();
+    const ctx = context("first");
+    const result = response("network");
+    const readHeaders = vi.fn(() => {
+      throw new Error("unnecessary snapshot");
+    });
+    Object.defineProperty(result, "headers", { get: readHeaders });
+    plugin.onRequest?.(req, pluginContext, ctx);
+    expect(() => plugin.onResponse?.(result, req, pluginContext, ctx)).not.toThrow();
+    expect(readHeaders).not.toHaveBeenCalled();
+    expect(plugin.onRequest?.(req, pluginContext, context("next"))).toBeUndefined();
+  });
+
+  it("isolates followers even when storage is disabled", async () => {
+    const plugin = withCache({ shouldCache: () => true, shouldStoreResponse: () => false });
+    plugin.setup?.(pluginContext);
+    const req = request();
+    const leader = context("leader");
+    plugin.onRequest?.(req, pluginContext, leader);
+    const first = plugin.onRequest?.(req, pluginContext, context("follower-1"));
+    const second = plugin.onRequest?.(req, pluginContext, context("follower-2"));
+    const network = response({ nested: { value: 1 } });
+    plugin.onResponse?.(network, req, pluginContext, leader);
+    const a = (await first) as UniversalResponse<{ nested: { value: number } }>;
+    const b = (await second) as UniversalResponse<{ nested: { value: number } }>;
+    a.data.nested.value = 2;
+    Object.assign(a.headers, { version: "2" });
+    Object.assign(a.metadata!, { source: "changed" });
+    expect(b.data.nested.value).toBe(1);
+    expect(b.headers.version).toBe("1");
+    expect(b.metadata!.source).toBe("network");
+    expect(network.data).toEqual({ nested: { value: 1 } });
+    b.data.nested.value = 3;
+    Object.assign(b.headers, { version: "3" });
+    Object.assign(b.metadata!, { source: "last-follower" });
+    expect(a.data.nested.value).toBe(2);
+    expect(network.headers.version).toBe("1");
+    expect(network.metadata!.source).toBe("network");
+    expect(network.data).toEqual({ nested: { value: 1 } });
+    expect(plugin.onRequest?.(req, pluginContext, context("next"))).toBeUndefined();
+  });
+
+  it("keeps stored snapshots isolated from every concurrent follower", async () => {
+    const plugin = withCache({ shouldCache: () => true });
+    plugin.setup?.(pluginContext);
+    const req = request();
+    const leader = context("leader");
+    plugin.onRequest?.(req, pluginContext, leader);
+    const first = plugin.onRequest?.(req, pluginContext, context("first"));
+    const last = plugin.onRequest?.(req, pluginContext, context("last"));
+    const original = response({ nested: { value: 1 } });
+    plugin.onResponse?.(original, req, pluginContext, leader);
+    const a = (await first) as UniversalResponse<{ nested: { value: number } }>;
+    const b = (await last) as UniversalResponse<{ nested: { value: number } }>;
+    a.data.nested.value = 2;
+    b.data.nested.value = 3;
+    Object.assign(b.headers, { version: "changed" });
+    Object.assign(b.metadata!, { source: "changed" });
+    expect(original.data).toEqual({ nested: { value: 1 } });
+    expect(await plugin.onRequest?.(req, pluginContext, context("hit"))).toMatchObject({
+      data: { nested: { value: 1 } },
+      headers: { version: "1" },
+      metadata: { source: "network" },
+    });
   });
 
   it("does not serialize authenticated input with the default key", () => {
@@ -345,6 +461,22 @@ function settlingContext(id: string) {
 }
 
 describe("Core3 settlement", () => {
+  it("settles a sole producer once and caches its isolated snapshot", async () => {
+    const store = vi.fn(() => true);
+    const plugin = withCache({ shouldCache: () => true, shouldStoreResponse: store });
+    plugin.setup?.(pluginContext);
+    const req = request();
+    const leader = settlingContext("leader");
+    plugin.onRequest?.(req, pluginContext, leader.ctx);
+    const result = response({ value: 1 });
+    plugin.onResponse?.(result, req, pluginContext, leader.ctx);
+    expect(store).not.toHaveBeenCalled();
+    await leader.settle({ ok: true, response: result });
+    expect(store).toHaveBeenCalledTimes(1);
+    (result.data as { value: number }).value = 2;
+    const hit = await plugin.onRequest?.(req, pluginContext, settlingContext("hit").ctx);
+    expect(hit).toMatchObject({ data: { value: 1 } });
+  });
   it("publishes only the final recovered/transformed response and accepts hits/followers", async () => {
     const store = vi.fn(() => true);
     const plugin = withCache({
